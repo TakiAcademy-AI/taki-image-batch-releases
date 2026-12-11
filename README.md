@@ -64,7 +64,7 @@ Không đăng nhập, không gửi dữ liệu sử dụng, không gọi mạng 
 Mỗi bản phát hành kèm tệp `SHA256SUMS.txt`. Trên Windows, mở PowerShell ở thư mục chứa tệp vừa tải rồi chạy:
 
 ```powershell
-Get-FileHash .\TAKI-IMAGE-BATCH-Setup-1.6.0-x64.exe -Algorithm SHA256
+Get-FileHash .\TAKI-IMAGE-BATCH-Setup-1.6.1-x64.exe -Algorithm SHA256
 ```
 
 Trên macOS, Linux: `shasum -a 256 <tên tệp>`. Kết quả phải trùng với dòng tương ứng trong `SHA256SUMS.txt`.

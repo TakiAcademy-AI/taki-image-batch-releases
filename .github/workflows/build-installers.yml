@@ -1,0 +1,235 @@
+name: Dựng bản cài
+# Dựng bản cài TAKI IMAGE BATCH từ mã nguồn private (nguyentatkiem/taki-image-batch) rồi đính vào bản phát hành
+# của repo này. Repo này public nên GitHub Actions miễn phí. Mã nguồn lấy bằng secret SOURCE_TOKEN (token đọc được
+# repo nguồn), chỉ nằm trong máy build, không đưa lên repo hay bản phát hành.
+# Các bước theo .github/workflows/build.yml + docs/RELEASE.md của mã nguồn: npm ci → typecheck → build → test →
+# electron-builder → chạy thử chính bản đã đóng gói (scripts/ui-sample.ts) trên đúng hệ điều hành của nó.
+# Bộ cài chưa ký số (Windows: SmartScreen; macOS: ký ad-hoc, tắt hardened runtime) như các bản trước.
+# Chạy tay: Actions → "Dựng bản cài" → Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Tag, nhánh hoặc mã commit của mã nguồn (ghi mã commit để dựng lại đúng một bản)"
+        required: true
+        default: main
+      release_tag:
+        description: "Bản phát hành ở repo này (vd v1.6.1); phải khớp version trong package.json của mã nguồn"
+        required: true
+      targets:
+        description: "Nền tảng cần dựng, cách nhau dấu cách: windows linux macos-intel macos-arm64"
+        required: true
+        default: "windows linux macos-intel macos-arm64"
+      publish:
+        description: "Đính vào bản phát hành (đặt làm bản mới nhất) sau khi chạy thử đạt"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-installers
+  cancel-in-progress: false
+
+env:
+  PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1" # Playwright chỉ điều khiển Electron khi chạy thử, không cần trình duyệt
+
+jobs:
+  plan:
+    name: Chọn nền tảng
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.m.outputs.matrix }}
+    steps:
+      - id: m
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          node -e '
+            const all = [
+              { target: "windows", os: "windows-latest", builder: "--win nsis --x64",
+                exe: "release/win-unpacked/TAKI IMAGE BATCH.exe", files: "src/release/TAKI-IMAGE-BATCH-Setup-*-x64.exe" },
+              { target: "linux", os: "ubuntu-22.04", builder: "--linux AppImage --x64",
+                exe: "release/linux-unpacked/taki-image-batch", files: "src/release/TAKI-IMAGE-BATCH-*-linux-x86_64.AppImage" },
+              { target: "macos-intel", os: "macos-15-intel", builder: "--mac dmg --x64", engine: "release/mac", arch: "darwin-x64",
+                exe: "release/mac/TAKI IMAGE BATCH.app/Contents/MacOS/TAKI IMAGE BATCH", files: "src/release/TAKI-IMAGE-BATCH-*-mac-x64.dmg" },
+              { target: "macos-arm64", os: "macos-latest", builder: "--mac dmg --arm64", engine: "release/mac-arm64", arch: "darwin-arm64",
+                exe: "release/mac-arm64/TAKI IMAGE BATCH.app/Contents/MacOS/TAKI IMAGE BATCH", files: "src/release/TAKI-IMAGE-BATCH-*-mac-arm64.dmg" },
+            ];
+            const want = process.env.TARGETS.split(/\s+/).filter(Boolean);
+            const bad = want.filter((t) => !all.some((a) => a.target === t));
+            if (bad.length) { console.log("::error::Nền tảng không hợp lệ: " + bad.join(", ")); process.exit(1); }
+            const include = all.filter((a) => want.includes(a.target));
+            if (!include.length) { console.log("::error::Chưa chọn nền tảng nào"); process.exit(1); }
+            require("fs").appendFileSync(process.env.GITHUB_OUTPUT, "matrix=" + JSON.stringify({ include }) + "\n");
+          '
+
+  package:
+    name: ${{ matrix.target }}
+    needs: plan
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Lấy mã nguồn
+        uses: actions/checkout@v5
+        with:
+          repository: nguyentatkiem/taki-image-batch
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: src/package-lock.json
+      - name: Kiểm phiên bản khớp bản phát hành và có ghi chú trong CHANGELOG
+        working-directory: src
+        shell: bash
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          if [ "v$VERSION" != "$TAG" ]; then echo "::error::package.json của mã nguồn là $VERSION, không khớp $TAG"; exit 1; fi
+          grep -q "^## $VERSION" CHANGELOG.md || { echo "::error::CHANGELOG.md chưa có mục ## $VERSION"; exit 1; }
+      - run: npm ci
+        working-directory: src
+      - run: npm run typecheck
+        working-directory: src
+      - run: npm run build
+        working-directory: src
+      - name: Kiểm thử đơn vị + nghiệm thu
+        run: npm test
+        working-directory: src
+
+      - name: Đóng gói (chưa ký số)
+        working-directory: src
+        shell: bash
+        run: |
+          export CSC_IDENTITY_AUTO_DISCOVERY=false
+          EXTRA=""
+          # macOS: ký ad-hoc để máy chip Apple chấp nhận gói; hardened runtime chỉ cần khi notarize
+          if [ "$RUNNER_OS" = "macOS" ]; then EXTRA="-c.mac.identity=- -c.mac.hardenedRuntime=false"; fi
+          npx electron-builder ${{ matrix.builder }} --publish never $EXTRA
+          ls -la release
+
+      - name: Kiểm thư viện xử lý ảnh đúng kiến trúc có trong gói
+        if: runner.os == 'macOS'
+        working-directory: src
+        shell: bash
+        run: ls "${{ matrix.engine }}/TAKI IMAGE BATCH.app/Contents/Resources/app.asar.unpacked/node_modules/@img" | grep "${{ matrix.arch }}"
+
+      - name: Chạy thử bản đóng gói (lô mẫu → xem trước → kiểm tra → xuất)
+        working-directory: src
+        shell: bash
+        env:
+          TAKI_EXE: ${{ github.workspace }}/src/${{ matrix.exe }}
+          TAKI_SHOTS: ${{ github.workspace }}/smoke-shots
+        run: |
+          mkdir -p "$TAKI_SHOTS"
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            xvfb-run -a npx tsx scripts/ui-sample.ts
+          else
+            npx tsx scripts/ui-sample.ts
+          fi
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: installer-${{ matrix.target }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: smoke-screenshots-${{ matrix.target }}
+          path: smoke-shots/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  publish:
+    name: Đính vào bản phát hành
+    needs: [plan, package]
+    if: ${{ !cancelled() && !contains(needs.*.result, 'failure') && inputs.publish }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.release_tag }}
+    steps:
+      - name: Lấy CHANGELOG của mã nguồn
+        uses: actions/checkout@v5
+        with:
+          repository: nguyentatkiem/taki-image-batch
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+      # Chỉ lấy bản cài đã chạy thử (installer-*), không lấy ảnh chụp chạy thử
+      - uses: actions/download-artifact@v5
+        with: { path: out, pattern: "installer-*", merge-multiple: true }
+      - name: Kiểm tên tệp khớp bộ phân loại của trang tải
+        run: |
+          cd out && ls -la
+          fail=0
+          for f in *; do
+            case "$f" in
+              *.exe) case "${f,,}" in *uninstall*) echo "::error::$f: tệp .exe chứa uninstall"; fail=1;; esac ;;
+              *-mac-arm64.dmg) ;;
+              *.dmg) case "${f,,}" in *arm64*|*aarch64*|*universal*) echo "::error::$f: bản mac Intel không được chứa arm64/aarch64/universal"; fail=1;; esac ;;
+              *.AppImage) ;;
+              *) echo "::error::$f: loại tệp không mong đợi"; fail=1 ;;
+            esac
+          done
+          exit $fail
+      - name: Đính vào bản phát hành, cập nhật SHA256SUMS.txt và ghi chú
+        run: |
+          VERSION="${TAG#v}"
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "TAKI IMAGE BATCH $VERSION" --notes "Bản cài TAKI IMAGE BATCH $VERSION." --latest
+          fi
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS.txt -O old-sums.txt 2>/dev/null || : > old-sums.txt
+          (cd out && sha256sum *) > new-sums.txt
+          # Giữ dòng cũ của tệp không dựng lại lần này, thay dòng của tệp vừa dựng
+          awk 'NR==FNR { fresh[$2]=1; print; next } !($2 in fresh)' new-sums.txt old-sums.txt | sort -k2 > out/SHA256SUMS.txt
+          cat out/SHA256SUMS.txt
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber out/*
+
+          # Ghi chú: mục phiên bản trong CHANGELOG + bảng tải về + bảng SHA-256 của mọi tệp đang đính kèm
+          awk -v v="## $VERSION" 'index($0, v) == 1 {on=1; next} /^## / && on {exit} on' src/CHANGELOG.md > changes.md
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[] | [.name, (.size|tostring)] | @tsv' > sizes.tsv
+          {
+            echo "## Có gì mới"
+            cat changes.md
+            echo
+            echo "![TAKI IMAGE BATCH $VERSION](https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/anh/S06-ban-lam-viec-day-du.png)"
+            echo
+            echo "## Tải về"
+            echo
+            echo "| Máy | Tệp |"
+            echo "|---|---|"
+            echo "| Windows 10/11 (64-bit) | \`TAKI-IMAGE-BATCH-Setup-$VERSION-x64.exe\` |"
+            echo "| macOS, máy chip Apple (M1–M4) | \`TAKI-IMAGE-BATCH-$VERSION-mac-arm64.dmg\` |"
+            echo "| macOS, máy Intel | \`TAKI-IMAGE-BATCH-$VERSION-mac-x64.dmg\` |"
+            echo "| Linux (64-bit) | \`TAKI-IMAGE-BATCH-$VERSION-linux-x86_64.AppImage\` |"
+            echo
+            echo "Bộ cài chưa ký số. Windows: ở cảnh báo SmartScreen bấm **More info → Run anyway**. macOS: mở \`.dmg\`, kéo vào **Applications**, lần đầu mở bằng chuột phải → **Open**."
+            echo
+            echo "Hướng dẫn cài đầy đủ: [README](https://github.com/$GITHUB_REPOSITORY#readme)."
+            echo
+            echo "## Mã SHA-256"
+            echo
+            echo "| Tệp | Dung lượng | SHA-256 |"
+            echo "|---|---|---|"
+            # tên tệp không có khoảng trắng: tách theo khoảng trắng cho cả hai tệp
+            awk 'NR==FNR { size[$1]=$2; next } { name=$2; sub(/^\*/, "", name); printf "| `%s` | %.1f MB | `%s` |\n", name, size[name]/1048576, $1 }' sizes.tsv out/SHA256SUMS.txt
+          } > notes.md
+          cat notes.md
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --title "TAKI IMAGE BATCH $VERSION" --notes-file notes.md --latest
